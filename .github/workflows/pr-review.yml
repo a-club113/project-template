@@ -18,6 +18,22 @@ jobs:
   review:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
+
+      - name: Set up python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: ".python-version"
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
       - name: Set up node
         uses: actions/setup-node@v6
 
@@ -37,7 +53,11 @@ jobs:
           fi
 
           {
-            echo 'Review the following unified diff.'
+            echo 'Review the ENTIRE unified diff below in a single response.'
+            echo '- The full diff is already included here. Do not use tools or try to read other files.'
+            echo '- List ALL findings at once, grouped by file, with line references where possible.'
+            echo '- Never stop after one item, never ask questions, and never offer to continue later.'
+            echo '- End with a short overall summary.'
             echo
             echo '```diff'
             head -c "$MAX_DIFF_BYTES" pr.diff
@@ -58,9 +78,12 @@ jobs:
             You are a senior software engineer performing a pull request code review.
             Point out bugs, security issues, readability problems, and missing tests.
             Reply in Japanese using Markdown, with concrete and concise bullet points.
+            This is a non-interactive, one-shot review: cover every issue in one reply,
+            grouped by file, and never ask follow-up questions or wait for confirmation.
             If no issues are found, say so briefly.
 
       - name: Post review comment
+        id: comment
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -76,4 +99,16 @@ jobs:
             } > comment.md
           fi
 
-          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file comment.md
+          comment_url=$(gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file comment.md)
+          echo "url=$comment_url" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_CICD_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          COMMENT_URL: ${{ steps.comment.outputs.url }}
+          REVIEW_FILE: comment.md
+        run: uv run python .github/scripts/notify_pr_review.py
