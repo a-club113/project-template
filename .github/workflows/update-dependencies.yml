@@ -30,6 +30,18 @@ jobs:
       - name: Update all dependencies
         run: uv sync -U
 
+      - name: Install Qt runtime libraries (only when PyQt/PySide is used)
+        run: |
+          # GUI libraries such as libEGL are missing on the hosted Ubuntu runner,
+          # so importing PyQt6/PySide6 fails during test collection without them.
+          if grep -qiE '^name = "(pyqt[56]|pyside[26])"' uv.lock; then
+            sudo apt-get update
+            sudo apt-get install -y \
+              libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          else
+            echo "No Qt binding found in uv.lock. Skipping."
+          fi
+
       - name: Check for changes
         id: diff
         run: |
@@ -42,6 +54,9 @@ jobs:
       - name: Run tests with updated dependencies
         id: test
         if: steps.diff.outputs.changed == 'true'
+        env:
+          # Run Qt without a display (no-op for projects that do not use Qt)
+          QT_QPA_PLATFORM: offscreen
         run: |
           # Detect whether any tests exist (pytest exit code 5 = no tests collected)
           set +e
