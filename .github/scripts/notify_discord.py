@@ -2,15 +2,18 @@
     Discord notification script for GitHub Actions CI/CD pipeline results.
 
     Sends formatted embed notifications to a Discord webhook with test results, coverage information, deployment status,
-    and dependency update results.
+    dependency update results, and Terraform plan summaries.
 """
+import json
 import os
 import sys
 from argparse import ArgumentParser, Namespace
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Final, Literal, Optional
+from pathlib import Path
+from typing import Final, Literal, NotRequired, Optional, TypedDict, cast
 
-from _discord_common import get_logger, send_embed
+from _discord_common import get_logger, send_embed, truncate
 from discord_webhook import DiscordEmbed
 
 logger = get_logger(__name__)
@@ -34,6 +37,53 @@ STATUS_CONFIG: Final[dict[str, dict[str, str]]] = {
     }
 }
 
+type PlanAction = Literal['create', 'update', 'replace', 'delete', 'import']
+
+PLAN_ACTION_LABELS: Final[dict[PlanAction, tuple[str, str]]] = {
+    'create': ('➕', 'add'),
+    'update': ('🔄', 'change'),
+    'replace': ('♻️', 'replace'),
+    'delete': ('➖', 'destroy'),
+    'import': ('📥', 'import')
+}
+PLAN_COLOR_CHANGES: Final[str] = '5865f2'
+PLAN_COLOR_NO_CHANGES: Final[str] = '57f287'
+PLAN_COLOR_DESTRUCTIVE: Final[str] = 'faa61a'
+PLAN_RESOURCE_LIST_LIMIT: Final[int] = 1000
+
+class TerraformChange(TypedDict):
+    """ The `change` object of a resource change in `terraform show -json` output. """
+    actions: list[str]
+    importing: NotRequired[dict[str, str]]
+
+class TerraformResourceChange(TypedDict):
+    """ An element of `resource_changes` in `terraform show -json` output. """
+    address: str
+    change: TerraformChange
+
+class TerraformPlanJson(TypedDict):
+    """ The subset of `terraform show -json` output used by this script. """
+    resource_changes: NotRequired[list[TerraformResourceChange]]
+
+@dataclass
+class PlanSummary:
+    """
+        Aggregated summary of a Terraform plan.
+
+        Attributes:
+            resources (dict[PlanAction, list[str]]): Resource addresses grouped by planned action.
+    """
+    resources: dict[PlanAction, list[str]] = field(default_factory=lambda: {action: [] for action in PLAN_ACTION_LABELS})
+
+    @property
+    def has_changes(self) -> bool:
+        """ Whether the plan contains any change. """
+        return any(self.resources.values())
+
+    @property
+    def is_destructive(self) -> bool:
+        """ Whether the plan destroys or replaces any resource. """
+        return bool(self.resources['delete'] or self.resources['replace'])
 def _parse_commit_timestamp(raw: Optional[str]) -> Optional[str]:
     """
         Validates and returns the commit timestamp string for Discord embeds.
@@ -79,6 +129,103 @@ def _format_code_size(raw: Optional[str]) -> Optional[str]:
     except ValueError:
         return None
 
+def _classify_actions(actions: list[str]) -> Optional[PlanAction]:
+    """
+        Converts the raw action list of a resource change into a single plan action.
+
+        Args:
+            actions (list[str]): Raw actions from `terraform show -json` (e.g. ['delete', 'create']).
+
+        Returns:
+            Optional[PlanAction]: The plan action, or None for no-op / read.
+    """
+    action_set = set(actions)
+
+    if action_set == {'create', 'delete'}:
+        return 'replace'
+    elif action_set == {'create'}:
+        return 'create'
+    elif action_set == {'update'}:
+        return 'update'
+    elif action_set == {'delete'}:
+        return 'delete'
+    else:
+        return None
+
+def _load_plan_summary(plan_json_path: Path) -> Optional[PlanSummary]:
+    """
+        Loads `terraform show -json` output and aggregates resource changes by action.
+
+        Args:
+            plan_json_path (Path): Path to the JSON plan file.
+
+        Returns:
+            Optional[PlanSummary]: Aggregated summary, or None if the file is missing or malformed.
+    """
+    if not plan_json_path.is_file():
+        logger.warning(f'Plan JSON not found: {plan_json_path}')
+
+        return None
+
+    try:
+        plan = cast(TerraformPlanJson, json.loads(plan_json_path.read_text(encoding='utf-8')))
+    except json.JSONDecodeError as e:
+        logger.warning(f'Failed to parse plan JSON: {e}')
+
+        return None
+
+    summary = PlanSummary()
+
+    for resource_change in plan.get('resource_changes', []):
+        change = resource_change['change']
+        address = resource_change['address']
+        action = _classify_actions(actions=change['actions'])
+
+        if action is not None:
+            summary.resources[action].append(address)
+
+        # インポートは他のアクション(no-op / update 等)と同時に発生するため別枠で数える
+        if 'importing' in change:
+            summary.resources['import'].append(address)
+
+    return summary
+
+def _format_plan_counts(summary: PlanSummary) -> str:
+    """
+        Formats the number of resources per action as a single line.
+
+        Args:
+            summary (PlanSummary): Aggregated plan summary.
+
+        Returns:
+            str: Text like '➕ 1 to add / 🔄 2 to change / ...', or 'No changes.' when nothing changes.
+    """
+    if not summary.has_changes:
+        return 'No changes. ✨'
+
+    return ' / '.join(
+        f'{emoji} {len(summary.resources[action])} to {label}'
+        for action, (emoji, label) in PLAN_ACTION_LABELS.items()
+        if summary.resources[action]
+    )
+
+def _format_plan_resources(summary: PlanSummary) -> str:
+    """
+        Formats the changed resource addresses grouped by action.
+
+        Args:
+            summary (PlanSummary): Aggregated plan summary.
+
+        Returns:
+            str: Lines like '♻️ `aws_iam_role.bot_execution`', truncated to the embed field limit.
+    """
+    lines = [
+        f'{emoji} `{address}`'
+        for action, (emoji, _) in PLAN_ACTION_LABELS.items()
+        for address in summary.resources[action]
+    ]
+
+    return truncate(text='\n'.join(lines), limit=PLAN_RESOURCE_LIST_LIMIT)
 def _build_test_embed(
     status: Literal['success', 'failure', 'cancelled'],
     branch: str,
@@ -322,6 +469,73 @@ def _build_dependencies_embed(
 
     return embed
 
+def _build_plan_embed(
+    status: Literal['success', 'failure', 'cancelled'],
+    branch: str,
+    commit_sha: str,
+    commit_message: str,
+    commit_timestamp: Optional[str],
+    run_url: str,
+    actor: str,
+    pr_number: str,
+    pr_url: str,
+    summary: Optional[PlanSummary]
+) -> DiscordEmbed:
+    """
+        Builds a Discord embed for a Terraform plan created on a pull request.
+
+        Args:
+            status (Literal['success', 'failure', 'cancelled']): Job status.
+            branch                                        (str): PR head branch name.
+            commit_sha                                    (str): PR head commit SHA.
+            commit_message                                (str): PR title.
+            commit_timestamp                    (Optional[str]): PR updated timestamp (ISO 8601).
+            run_url                                       (str): GitHub Actions run URL.
+            actor                                         (str): GitHub actor.
+            pr_number                                     (str): Pull request number.
+            pr_url                                        (str): Pull request URL.
+            summary                     (Optional[PlanSummary]): Aggregated plan summary, or None if unavailable.
+
+        Returns:
+            DiscordEmbed: Configured embed instance.
+    """
+    if status != 'success' or summary is None:
+        cfg = STATUS_CONFIG.get(status, STATUS_CONFIG['failure'])
+        title = f'{cfg["emoji"]} Terraform Plan Failed'
+        color = cfg['color']
+    elif not summary.has_changes:
+        title = '📋 Terraform Plan (No Changes)'
+        color = PLAN_COLOR_NO_CHANGES
+    elif summary.is_destructive:
+        title = '⚠️ Terraform Plan (Destroy / Replace Included)'
+        color = PLAN_COLOR_DESTRUCTIVE
+    else:
+        title = '📋 Terraform Plan'
+        color = PLAN_COLOR_CHANGES
+
+    short_sha = commit_sha[:7] if commit_sha else 'unknown'
+    short_msg = (commit_message[:72] + '...') if len(commit_message) > 72 else commit_message
+    utc_ts = _parse_commit_timestamp(commit_timestamp)
+
+    embed = DiscordEmbed(title=title, url=run_url, color=color)
+
+    if utc_ts:
+        embed.set_timestamp(utc_ts)
+
+    embed.add_embed_field(name='🔀 Pull Request', value=f'[#{pr_number}]({pr_url}) {short_msg}', inline=False)
+    embed.add_embed_field(name='🌿 Branch', value=f'`{branch}`', inline=True)
+    embed.add_embed_field(name='👤 Actor', value=actor, inline=True)
+    embed.add_embed_field(name='📝 Commit', value=f'`{short_sha}`', inline=True)
+
+    if summary is not None:
+        embed.add_embed_field(name='📊 Summary', value=_format_plan_counts(summary=summary), inline=False)
+
+        if summary.has_changes:
+            embed.add_embed_field(name='🧱 Resources', value=_format_plan_resources(summary=summary), inline=False)
+
+    embed.set_footer(text='GitHub Actions • traffic-bot-lambda')
+
+    return embed
 def notify_test(args: Namespace) -> None:
     """
         Sends a test result notification to Discord.
@@ -419,6 +633,43 @@ def notify_dependencies(args: Namespace) -> None:
         f'(status={args.status}, no_changes={args.no_changes}, rolled_back={args.rolled_back})'
     )
 
+def notify_plan(args: Namespace) -> None:
+    """
+        Sends a Terraform plan notification to Discord with the full plan text attached.
+
+        Args:
+            args (Namespace): Parsed CLI arguments.
+    """
+    webhook_url = args.webhook_url or os.environ.get('DISCORD_WEBHOOK_URL', '')
+
+    if not webhook_url:
+        logger.error('DISCORD_WEBHOOK_URL is not set.')
+
+        sys.exit(1)
+
+    summary = _load_plan_summary(plan_json_path=Path(args.plan_json)) if args.status == 'success' else None
+
+    embed = _build_plan_embed(
+        status=args.status,
+        branch=args.branch,
+        commit_sha=args.commit_sha,
+        commit_message=args.commit_message,
+        commit_timestamp=args.commit_timestamp,
+        run_url=args.run_url,
+        actor=args.actor,
+        pr_number=args.pr_number,
+        pr_url=args.pr_url,
+        summary=summary
+    )
+
+    send_embed(
+        webhook_url=webhook_url,
+        embed=embed,
+        attachment_path=Path(args.plan_text),
+        attachment_name=f'terraform-plan-pr-{args.pr_number}.txt'
+    )
+
+    logger.info(f'Plan notification sent successfully (status={args.status}, pr={args.pr_number})')
 def main() -> None:
     """ Entry point for the Discord notification script. """
     def add_common_args(p: ArgumentParser) -> None:
@@ -463,6 +714,13 @@ def main() -> None:
     dependencies_parser.add_argument('--rolled-back', action='store_true', dest='rolled_back')
     dependencies_parser.set_defaults(func=notify_dependencies)
 
+    plan_parser = subparsers.add_parser('plan')
+    add_common_args(plan_parser)
+    plan_parser.add_argument('--pr-number', required=True, dest='pr_number')
+    plan_parser.add_argument('--pr-url', required=True, dest='pr_url')
+    plan_parser.add_argument('--plan-json', required=True, dest='plan_json')
+    plan_parser.add_argument('--plan-text', required=True, dest='plan_text')
+    plan_parser.set_defaults(func=notify_plan)
     args = parser.parse_args()
     args.func(args)
 

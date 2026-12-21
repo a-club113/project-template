@@ -4,7 +4,8 @@
     Provides common constants, text helpers, and the webhook sender used by both `notify_discord.py` and `notify_github_events.py`.
 """
 from logging import INFO, Logger, basicConfig, getLogger
-from typing import Final
+from pathlib import Path
+from typing import Final, Optional
 
 from discord_webhook import DiscordEmbed, DiscordWebhook
 
@@ -46,13 +47,20 @@ def truncate(text: str, limit: int = EMBED_FIELD_LIMIT) -> str:
 
     return text[:limit] + '\n...'
 
-def send_embed(webhook_url: str, embed: DiscordEmbed) -> None:
+def send_embed(
+    webhook_url: str,
+    embed: DiscordEmbed,
+    attachment_path: Optional[Path] = None,
+    attachment_name: Optional[str] = None
+) -> None:
     """
         Sends a Discord embed via webhook with automatic rate-limit retry.
 
         Args:
-            webhook_url    (str): Discord webhook URL.
-            embed (DiscordEmbed): Embed object to send.
+            webhook_url                (str): Discord webhook URL.
+            embed             (DiscordEmbed): Embed object to send.
+            attachment_path (Optional[Path]): File to attach to the message. Skipped if None or missing.
+            attachment_name  (Optional[str]): File name shown in Discord. Defaults to the attachment's own name.
 
         Raises:
             RuntimeError: If the webhook request fails.
@@ -64,6 +72,12 @@ def send_embed(webhook_url: str, embed: DiscordEmbed) -> None:
         rate_limit_retry=True
     )
     webhook.add_embed(embed=embed)
+
+    if attachment_path is not None and attachment_path.is_file():
+        webhook.add_file(
+            file=attachment_path.read_bytes(),
+            filename=attachment_name or attachment_path.name
+        )
 
     res = webhook.execute()
 

@@ -1,8 +1,7 @@
 name: Template Sync
 
 on:
-  schedule:
-    - cron: '0 0 * * 1'
+  # 定期実行は scheduled_GHA (EventBridge Scheduler → workflow_dispatch) から起動する
   workflow_dispatch:
 
 jobs:
