@@ -4,12 +4,12 @@
     Sends formatted embed notifications to a Discord webhook with test results, coverage information, deployment status,
     dependency update results, and Terraform plan summaries.
 """
-import json
 import os
 import sys
 from argparse import ArgumentParser, Namespace
 from dataclasses import dataclass, field
 from datetime import datetime
+from json import JSONDecodeError, loads
 from pathlib import Path
 from typing import Final, Literal, NotRequired, Optional, TypedDict, cast
 
@@ -168,8 +168,8 @@ def _load_plan_summary(plan_json_path: Path) -> Optional[PlanSummary]:
         return None
 
     try:
-        plan = cast(TerraformPlanJson, json.loads(plan_json_path.read_text(encoding='utf-8')))
-    except json.JSONDecodeError as e:
+        plan = cast(TerraformPlanJson, loads(plan_json_path.read_text(encoding='utf-8')))
+    except JSONDecodeError as e:
         logger.warning(f'Failed to parse plan JSON: {e}')
 
         return None
@@ -296,8 +296,6 @@ def _build_test_embed(
     if duration:
         embed.add_embed_field(name='⏱️ Duration', value=f'{duration} s', inline=True)
 
-    embed.set_footer(text='GitHub Actions • twitter-discord-bot-lambda')
-
     return embed
 
 def _build_deploy_embed(
@@ -383,8 +381,6 @@ def _build_deploy_embed(
         elif size_after:
             embed.add_embed_field(name='📊 Code Size', value=size_after, inline=True)
 
-    embed.set_footer(text='GitHub Actions • twitter-discord-bot-lambda')
-
     return embed
 
 def _build_dependencies_embed(
@@ -465,8 +461,6 @@ def _build_dependencies_embed(
         )
         embed.add_embed_field(name='📦 Updated Files', value=updated_files, inline=False)
 
-    embed.set_footer(text='GitHub Actions • twitter-discord-bot-lambda')
-
     return embed
 
 def _build_plan_embed(
@@ -533,9 +527,8 @@ def _build_plan_embed(
         if summary.has_changes:
             embed.add_embed_field(name='🧱 Resources', value=_format_plan_resources(summary=summary), inline=False)
 
-    embed.set_footer(text='GitHub Actions • traffic-bot-lambda')
-
     return embed
+
 def notify_test(args: Namespace) -> None:
     """
         Sends a test result notification to Discord.

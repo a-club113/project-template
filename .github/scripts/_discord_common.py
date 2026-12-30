@@ -1,8 +1,10 @@
 """
     Shared utilities for Discord webhook notification scripts.
 
-    Provides common constants, text helpers, and the webhook sender used by both `notify_discord.py` and `notify_github_events.py`.
+    Provides common constants, text helpers, and the webhook sender used by `notify_discord.py`, `notify_github_events.py`
+    and `notify_pr_review.py`.
 """
+import os
 from logging import INFO, Logger, basicConfig, getLogger
 from pathlib import Path
 from typing import Final, Optional
@@ -13,6 +15,8 @@ GITHUB_AVATAR_URL: Final[str] = 'https://avatars.githubusercontent.com/u/9919?s=
 GITHUB_USERNAME: Final[str] = 'GitHub Event Notification'
 LOG_FORMAT: Final[str] = '%(levelname)s\t%(message)s'
 EMBED_FIELD_LIMIT: Final[int] = 1000
+FOOTER_PREFIX: Final[str] = 'GitHub Actions'
+FOOTER_SEPARATOR: Final[str] = ' • '
 
 def get_logger(name: str) -> Logger:
     """
@@ -47,6 +51,36 @@ def truncate(text: str, limit: int = EMBED_FIELD_LIMIT) -> str:
 
     return text[:limit] + '\n...'
 
+def get_repository_name() -> Optional[str]:
+    """
+        Returns the repository name (without owner) of the running workflow.
+
+        Reads `GITHUB_REPOSITORY` (owner/repo format), which GitHub Actions sets automatically.
+
+        Returns:
+            Optional[str]: Repository name such as 'project-template', or None if the variable is not set.
+    """
+    full_name = os.environ.get('GITHUB_REPOSITORY', '').strip()
+
+    if not full_name:
+        return None
+
+    return full_name.rsplit('/', maxsplit=1)[-1]
+
+def build_footer_text() -> str:
+    """
+        Builds the footer text shared by every notification.
+
+        Returns:
+            str: Text like 'GitHub Actions • project-template', or 'GitHub Actions' if the repository is unknown.
+    """
+    repo_name = get_repository_name()
+
+    if repo_name is None:
+        return FOOTER_PREFIX
+
+    return f'{FOOTER_PREFIX}{FOOTER_SEPARATOR}{repo_name}'
+
 def send_embed(
     webhook_url: str,
     embed: DiscordEmbed,
@@ -55,6 +89,8 @@ def send_embed(
 ) -> None:
     """
         Sends a Discord embed via webhook with automatic rate-limit retry.
+
+        The shared footer (see `build_footer_text`) is always set here, so callers do not need to set it themselves.
 
         Args:
             webhook_url                (str): Discord webhook URL.
@@ -71,6 +107,7 @@ def send_embed(
         avatar_url=GITHUB_AVATAR_URL,
         rate_limit_retry=True
     )
+    embed.set_footer(text=build_footer_text())
     webhook.add_embed(embed=embed)
 
     if attachment_path is not None and attachment_path.is_file():
