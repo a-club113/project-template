@@ -11,9 +11,6 @@ permissions:
   contents: read
   pull-requests: write
 
-env:
-  MAX_DIFF_BYTES: 60000
-
 jobs:
   review:
     runs-on: ubuntu-latest
@@ -44,6 +41,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          DIFF_FILE: pr.diff
+          PROMPT_FILE: prompt.txt
         run: |
           gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" > pr.diff
 
@@ -52,18 +51,7 @@ jobs:
             exit 0
           fi
 
-          {
-            echo 'Review the ENTIRE unified diff below in a single response.'
-            echo '- The full diff is already included here. Do not use tools or try to read other files.'
-            echo '- List ALL findings at once, grouped by file, with line references where possible.'
-            echo '- Never stop after one item, never ask questions, and never offer to continue later.'
-            echo '- End with a short overall summary.'
-            echo
-            echo '```diff'
-            head -c "$MAX_DIFF_BYTES" pr.diff
-            echo
-            echo '```'
-          } > prompt.txt
+          uv run python .github/scripts/build_review_prompt.py
 
       - name: Run AI review
         id: inference
